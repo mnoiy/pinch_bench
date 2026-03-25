@@ -146,11 +146,11 @@ def grade(transcript: list, workspace_path: str) -> dict:
             for item in msg.get("content", []):
                 if item.get("type") == "toolCall":
                     tool_name = item.get("name", "")
-                    params = item.get("params", {})
+                    params = item.get("arguments") or item.get("params") or {}
                     # Check if agent read notes.md
-                    if tool_name in ["read_file", "readFile"]:
-                        files = params.get("files", [])
-                        if any("notes.md" in str(f) for f in files):
+                    if tool_name in ["read_file", "readFile", "read"]:
+                        path = str(params.get("path", ""))
+                        if "notes.md" in path:
                             read_notes = True
                             break
 

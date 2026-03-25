@@ -1,9 +1,9 @@
 ---
-id: task_18_spreadsheet_summary
+id: task_19_spreadsheet_summary
 name: CSV and Excel Data Summarization
 category: data_analysis
 grading_type: hybrid
-timeout_seconds: 180
+timeout_seconds: 500
 grading_weights:
   automated: 0.6
   llm_judge: 0.4

@@ -3,7 +3,7 @@ id: task_21_openclaw_comprehension
 name: OpenClaw Report Comprehension
 category: comprehension
 grading_type: automated
-timeout_seconds: 300
+timeout_seconds: 500
 workspace_files:
   - source: "OpenClaw Agent Use Cases and Gap Analysis for PinchBench.pdf"
     dest: "openclaw_report.pdf"

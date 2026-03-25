@@ -3,7 +3,7 @@ id: task_11_clawdhub
 name: Create Project Structure
 category: file_ops
 grading_type: automated
-timeout_seconds: 120
+timeout_seconds: 500
 workspace_files: []
 ---
 

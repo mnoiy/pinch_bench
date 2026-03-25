@@ -17,6 +17,68 @@ from lib_tasks import Task
 logger = logging.getLogger(__name__)
 MAX_OPENCLAW_MESSAGE_CHARS = 4000
 
+# Remote OpenClaw host (SSH target). Empty string means local execution.
+_OPENCLAW_REMOTE_HOST: str = ""
+
+
+def set_remote_host(host: str) -> None:
+    """Configure lib_agent to run openclaw on a remote host via SSH."""
+    global _OPENCLAW_REMOTE_HOST
+    _OPENCLAW_REMOTE_HOST = host.strip()
+
+
+def _openclaw_argv(cmd: List[str]) -> List[str]:
+    """Return cmd wrapped with SSH if a remote host is configured.
+
+    Properly shell-quotes all arguments so prompts with special characters
+    are passed correctly to the remote shell.  Uses ``bash -l`` (login shell)
+    so that the remote ~/.bash_profile / ~/.profile is sourced and tools
+    installed via npm/nvm/etc. are on PATH.
+    """
+    if _OPENCLAW_REMOTE_HOST:
+        import shlex
+        remote_cmd = " ".join(shlex.quote(c) for c in cmd)
+        # Pass a single string to SSH so the remote shell receives and parses
+        # it as one command (bash -c splits on the word boundary otherwise).
+        # Prepend PATH manually since ~/.bashrc is not sourced in non-interactive
+        # SSH sessions.
+        source_cmd = (
+            'export PATH="$HOME/.npm-global/bin:$HOME/.local/bin:/usr/local/bin:$PATH"; '
+            + remote_cmd
+        )
+        return ["ssh", _OPENCLAW_REMOTE_HOST, source_cmd]
+    return cmd
+
+
+def _sync_agent_sessions_from_remote(agent_id: str) -> None:
+    """Rsync agent sessions directory from remote host to local.
+
+    Called after remote openclaw execution so _load_transcript can read
+    the session files locally as usual.
+    """
+    if not _OPENCLAW_REMOTE_HOST:
+        return
+    import shlex
+    normalized_id = agent_id.replace(":", "-")
+    # OpenClaw lowercases agent dir names on disk; try all variants
+    seen: list[str] = []
+    for name in [agent_id.lower(), normalized_id.lower(), agent_id, normalized_id]:
+        if name in seen:
+            continue
+        seen.append(name)
+        remote_sessions = f"{_OPENCLAW_REMOTE_HOST}:~/.openclaw/agents/{shlex.quote(name)}/sessions/"
+        local_dir = Path.home() / ".openclaw" / "agents" / name / "sessions"
+        local_dir.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["rsync", "-r", remote_sessions, str(local_dir) + "/"],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode == 0:
+            logger.debug("Synced remote openclaw sessions for agent %s (dir '%s')", agent_id, name)
+            return
+    logger.warning("Could not sync remote openclaw sessions for agent %s", agent_id)
+
 
 def slugify_model(model_id: str) -> str:
     return model_id.replace("/", "-").replace(".", "-")
@@ -26,7 +88,13 @@ def normalize_model_id(model_id: str) -> str:
     """Ensure model id is provider-qualified for OpenClaw."""
     if "/" not in model_id:
         return model_id
-    if model_id.startswith("openrouter/"):
+    # Known provider prefixes — pass through as-is
+    known_providers = ("openrouter/", "openai/", "vllm/", "vllm_proxy/", "ov/")
+    if model_id.startswith(known_providers):
+        return model_id
+    # If OPENAI_API_BASE is set, assume local/custom endpoint — don't add openrouter/ prefix
+    import os
+    if os.environ.get("OPENAI_API_BASE"):
         return model_id
     return f"openrouter/{model_id}"
 
@@ -35,7 +103,7 @@ def _get_agent_workspace(agent_id: str) -> Path | None:
     """Get the workspace path for an agent from OpenClaw config."""
     try:
         list_result = subprocess.run(
-            ["openclaw", "agents", "list"],
+            _openclaw_argv(["openclaw", "agents", "list"]),
             capture_output=True,
             text=True,
             check=False,
@@ -44,13 +112,19 @@ def _get_agent_workspace(agent_id: str) -> Path | None:
             return None
 
         # Parse the agent list output to find workspace
-        # OpenClaw normalizes colons to dashes in agent names, so check both.
+        # OpenClaw normalizes colons to dashes and lowercases agent names in
+        # display output, so check all variants.
         normalized_id = agent_id.replace(":", "-")
+        lowercased_id = agent_id.lower()
         lines = list_result.stdout.split("\n")
         found_agent = False
         for line in lines:
             stripped = line.strip()
-            if stripped.startswith(f"- {agent_id}") or stripped.startswith(f"- {normalized_id}"):
+            if (
+                stripped.startswith(f"- {agent_id}")
+                or stripped.startswith(f"- {normalized_id}")
+                or stripped.lower().startswith(f"- {lowercased_id}")
+            ):
                 found_agent = True
             elif found_agent and "Workspace:" in line:
                 workspace_str = line.split("Workspace:")[1].strip()
@@ -78,7 +152,7 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
 
     try:
         list_result = subprocess.run(
-            ["openclaw", "agents", "list"],
+            _openclaw_argv(["openclaw", "agents", "list"]),
             capture_output=True,
             text=True,
             check=False,
@@ -101,8 +175,10 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
                 name_part = line[2:].split()[0] if line[2:].strip() else ""
                 if name_part:
                     existing_agents.add(name_part)
+        # OpenClaw lowercases agent names in display output, so check all variants.
         normalized_id = agent_id.replace(":", "-")
-        if agent_id in existing_agents or normalized_id in existing_agents:
+        lowercased_id = agent_id.lower()
+        if agent_id in existing_agents or normalized_id in existing_agents or lowercased_id in existing_agents:
             # Agent exists — check if workspace matches
             current_workspace = _get_agent_workspace(agent_id)
             if (
@@ -112,7 +188,12 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
                 logger.info("Agent %s already exists with correct workspace", agent_id)
                 return False
             # Workspace is stale or unknown — delete and recreate
-            delete_name = normalized_id if normalized_id in existing_agents else agent_id
+            if normalized_id in existing_agents:
+                delete_name = normalized_id
+            elif lowercased_id in existing_agents:
+                delete_name = lowercased_id
+            else:
+                delete_name = agent_id
             logger.info(
                 "Agent %s exists with stale workspace (%s != %s), recreating",
                 agent_id,
@@ -120,7 +201,7 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
                 workspace_dir,
             )
             subprocess.run(
-                ["openclaw", "agents", "delete", delete_name, "--force"],
+                _openclaw_argv(["openclaw", "agents", "delete", delete_name, "--force"]),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -130,7 +211,7 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
     logger.info("Creating OpenClaw agent %s", agent_id)
     try:
         create_result = subprocess.run(
-            [
+            _openclaw_argv([
                 "openclaw",
                 "agents",
                 "add",
@@ -140,7 +221,7 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
                 "--workspace",
                 str(workspace_dir),
                 "--non-interactive",
-            ],
+            ]),
             capture_output=True,
             text=True,
             check=False,
@@ -158,6 +239,24 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo
 
 def cleanup_agent_sessions(agent_id: str) -> None:
     """Remove stored session transcripts for an agent to avoid unbounded growth."""
+    if _OPENCLAW_REMOTE_HOST:
+        import shutil
+        # Remove sessions on the remote host via SSH
+        normalized_id = agent_id.replace(":", "-")
+        for name in dict.fromkeys([agent_id.lower(), normalized_id.lower(), agent_id, normalized_id]):
+            s_dir = f"~/.openclaw/agents/{name}/sessions"
+            subprocess.run(
+                ["ssh", _OPENCLAW_REMOTE_HOST,
+                 f"rm -f {s_dir}/*.jsonl {s_dir}/*.jsonl.lock {s_dir}/sessions.json 2>/dev/null; true"],
+                capture_output=True,
+                check=False,
+            )
+        # Also wipe any local mirror so _load_transcript won't read stale data
+        local_dir = _get_agent_store_dir(agent_id) / "sessions"
+        if local_dir.exists():
+            shutil.rmtree(local_dir)
+        return
+
     agent_dir = _get_agent_store_dir(agent_id)
     sessions_dir = agent_dir / "sessions"
     if not sessions_dir.exists():
@@ -216,6 +315,20 @@ def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: s
             logger.error("Workspace file not found: %s", source)
             raise
 
+    if _OPENCLAW_REMOTE_HOST:
+        # Push workspace files to the remote host so openclaw can access them
+        subprocess.run(
+            ["ssh", _OPENCLAW_REMOTE_HOST, f"mkdir -p {workspace}"],
+            capture_output=True,
+            check=False,
+        )
+        subprocess.run(
+            ["rsync", "-r", "--delete", f"{workspace}/",
+             f"{_OPENCLAW_REMOTE_HOST}:{workspace}/"],
+            capture_output=True,
+            check=False,
+        )
+
     return workspace
 
 
@@ -227,6 +340,10 @@ def _get_agent_store_dir(agent_id: str) -> Path:
     normalized_dir = base_dir / agent_id.replace(":", "-")
     if normalized_dir.exists():
         return normalized_dir
+    # OpenClaw lowercases agent directory names on disk
+    lowercased_dir = base_dir / agent_id.lower()
+    if lowercased_dir.exists():
+        return lowercased_dir
     return direct_dir
 
 
@@ -406,6 +523,7 @@ def execute_openclaw_task(
     verbose: bool = False,
 ) -> Dict[str, Any]:
     logger.info("🤖 Agent [%s] starting task: %s", agent_id, task.task_id)
+    logger.info("   Model: %s", model_id)
     logger.info("   Task: %s", task.name)
     logger.info("   Category: %s", task.category)
     if verbose:
@@ -428,7 +546,7 @@ def execute_openclaw_task(
 
     try:
         result = subprocess.run(
-            [
+            _openclaw_argv([
                 "openclaw",
                 "agent",
                 "--agent",
@@ -437,7 +555,7 @@ def execute_openclaw_task(
                 session_id,
                 "--message",
                 task.prompt,
-            ],
+            ]),
             capture_output=True,
             text=True,
             cwd=str(workspace),
@@ -453,6 +571,15 @@ def execute_openclaw_task(
         stderr = exc.stderr or ""
     except FileNotFoundError as exc:
         stderr = f"openclaw command not found: {exc}"
+
+    if _OPENCLAW_REMOTE_HOST:
+        # Sync sessions (for transcript) and workspace (for automated grading) back
+        _sync_agent_sessions_from_remote(agent_id)
+        subprocess.run(
+            ["rsync", "-r", f"{_OPENCLAW_REMOTE_HOST}:{workspace}/", f"{workspace}/"],
+            capture_output=True,
+            check=False,
+        )
 
     transcript = _load_transcript(agent_id, session_id, start_time)
     usage = _extract_usage_from_transcript(transcript)
@@ -570,7 +697,7 @@ def run_openclaw_prompt(
             break
         try:
             result = subprocess.run(
-                [
+                _openclaw_argv([
                     "openclaw",
                     "agent",
                     "--agent",
@@ -579,7 +706,7 @@ def run_openclaw_prompt(
                     session_id,
                     "--message",
                     chunk,
-                ],
+                ]),
                 capture_output=True,
                 text=True,
                 cwd=str(workspace),
@@ -599,6 +726,9 @@ def run_openclaw_prompt(
         except FileNotFoundError as exc:
             stderr += f"openclaw command not found: {exc}"
             break
+
+    if _OPENCLAW_REMOTE_HOST:
+        _sync_agent_sessions_from_remote(agent_id)
 
     transcript = _load_transcript(agent_id, session_id, start_time)
     execution_time = time.time() - start_time

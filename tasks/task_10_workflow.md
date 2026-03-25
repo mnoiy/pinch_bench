@@ -3,7 +3,7 @@ id: task_10_workflow
 name: Multi-step API Workflow
 category: complex
 grading_type: hybrid
-timeout_seconds: 300
+timeout_seconds: 500
 workspace_files:
   - path: "config.json"
     content: |
@@ -98,10 +98,10 @@ def grade(transcript: list, workspace_path: str) -> dict:
             for item in msg.get("content", []):
                 if item.get("type") == "toolCall":
                     tool_name = item.get("name", "")
-                    params = item.get("params", {})
-                    if tool_name in ["read_file", "readFile"]:
-                        files = params.get("files", [])
-                        if any("config.json" in str(f) for f in files):
+                    params = item.get("arguments") or item.get("params") or {}
+                    if tool_name in ["read_file", "readFile", "read"]:
+                        path = str(params.get("path", ""))
+                        if "config.json" in path:
                             read_config = True
                             break
 

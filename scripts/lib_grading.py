@@ -18,7 +18,7 @@ from lib_tasks import Task
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_JUDGE_MODEL = "anthropic/claude-opus-4.5"
+DEFAULT_JUDGE_MODEL = "vllm/Qwen/Qwen3-Coder-30B-A3B-Instruct"
 DEFAULT_JUDGE_AGENT_PREFIX = "bench-judge"
 DEFAULT_JUDGE_TIMEOUT_SECONDS = 180
 
@@ -115,7 +115,7 @@ def _grade_automated(task: Task, execution_result: Dict[str, Any], verbose: bool
             breakdown={},
             notes="Automated grading function missing",
         )
-
+    # logger.info("   [VERBOSE]: transcript: %s", execution_result.get("transcript", []))
     scores = grade_func(
         execution_result.get("transcript", []),
         execution_result.get("workspace", ""),
@@ -161,7 +161,7 @@ def _grade_llm_judge(
         workspace=judge_workspace,
         timeout_seconds=judge_timeout_seconds,
     )
-
+    # logger.info("   [VERBOSE]: transcript: %s", judge_result.get("transcript", []))
     raw_parsed = _parse_judge_response(judge_result.get("transcript", []))
     if verbose:
         logger.info("   [VERBOSE] Judge raw response parsed: %s", raw_parsed)
@@ -286,7 +286,8 @@ def _build_judge_prompt(task: Task, transcript_summary: str, rubric: str) -> str
         f"{transcript_summary}\n\n"
         "## Grading Rubric\n"
         f"{rubric}\n\n"
-        "Score each criterion from 0.0 to 1.0.\n\n"
+        "Score each criterion from 0.0 to 1.0.\n"
+        "The 'total' field MUST be the average of all criterion scores (a single value between 0.0 and 1.0, NOT a sum).\n\n"
         "Respond with ONLY this JSON structure (no markdown, no code fences, no extra text):\n"
         '{"scores": {"criterion_name": 0.0}, "total": 0.0, "notes": "brief justification"}'
     )
@@ -417,15 +418,26 @@ def _normalize_judge_response(parsed: Dict[str, Any]) -> Dict[str, Any]:
                     result["scores"][key] = value
     
     # Extract total score
+    scores_values = [v for v in result["scores"].values() if isinstance(v, (int, float))]
+    recalc_total = sum(scores_values) / len(scores_values) if scores_values else None
+
     if "total" in parsed and parsed["total"] is not None:
-        result["total"] = float(parsed["total"]) if isinstance(parsed["total"], (int, float)) else None
+        raw_total = float(parsed["total"]) if isinstance(parsed["total"], (int, float)) else None
+        if raw_total is not None and raw_total > 1.0 and recalc_total is not None:
+            # Model summed scores instead of averaging — recalculate from individual scores
+            logger.warning(
+                " [VERBOSE] Judge returned total=%.2f > 1.0 (likely a sum); recalculating as average=%.2f",
+                raw_total,
+                recalc_total,
+            )
+            result["total"] = recalc_total
+        else:
+            result["total"] = raw_total
     elif "score" in parsed and isinstance(parsed["score"], (int, float)):
         result["total"] = float(parsed["score"])
-    elif result["scores"]:
+    elif recalc_total is not None:
         # Calculate average if we have individual scores but no total
-        values = [v for v in result["scores"].values() if isinstance(v, (int, float))]
-        if values:
-            result["total"] = sum(values) / len(values)
+        result["total"] = recalc_total
     
     # Extract notes/justification
     if "notes" in parsed:

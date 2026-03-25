@@ -27,6 +27,7 @@ from lib_agent import (
     cleanup_agent_sessions,
     ensure_agent_exists,
     execute_openclaw_task,
+    set_remote_host,
     slugify_model,
 )
 from lib_grading import GradeResult, grade_task
@@ -177,7 +178,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--suite",
         default="all",
-        help='Tasks to run: "all", "automated-only", or comma-separated IDs',
+        help='Tasks to run: "all", "automated-only", "judge-only" (llm_judge+hybrid), or comma-separated IDs',
     )
     parser.add_argument(
         "--output-dir",
@@ -213,6 +214,11 @@ def _parse_args() -> argparse.Namespace:
         help="Number of runs per task for averaging",
     )
     parser.add_argument(
+        "--exclude",
+        default="",
+        help="Comma-separated task IDs to skip (e.g. task_06_events,task_16_market_research)",
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -224,6 +230,43 @@ def _parse_args() -> argparse.Namespace:
         metavar="KEY",
         help="Official key to mark submission as official (can also use PINCHBENCH_OFFICIAL_KEY env var)",
     )
+    parser.add_argument(
+        "--vllm-container",
+        default="",
+        help="Docker container name for vllm. When set, the container is restarted after tasks listed in --vllm-reset-tasks to clear KV cache corruption from binary file reads.",
+    )
+    parser.add_argument(
+        "--vllm-health-url",
+        default="http://edgeaihost18.sh.intel.com:8086/v1/models",
+        help="URL polled after restart to confirm vllm is ready (default: http://edgeaihost18.sh.intel.com:8086/v1/models)",
+    )
+    parser.add_argument(
+        "--vllm-host",
+        default="edgeaihost18.sh.intel.com",
+        help="SSH host where the vllm Docker container runs (default: edgeaihost18.sh.intel.com). Requires passwordless SSH.",
+    )
+    parser.add_argument(
+        "--vllm-docker-host",
+        default="",
+        help="Docker daemon TCP address on the vllm host, e.g. tcp://192.168.10.18:2375. Alternative to SSH-based restart.",
+    )
+    parser.add_argument(
+        "--vllm-reset-tasks",
+        default="task_20_eli5_pdf_summary,task_21_openclaw_comprehension",
+        help="Comma-separated task IDs that trigger a vllm restart after execution (default: PDF tasks)",
+    )
+    parser.add_argument(
+        "--judge-model",
+        default=None,
+        help="Model to use for llm_judge/hybrid grading. Defaults to --model if not specified.",
+    )
+    parser.add_argument(
+        "--openclaw-host",
+        default="",
+        help="SSH target where openclaw runs (e.g. edgeai@192.168.10.101). "
+             "When set, all openclaw calls are forwarded via SSH and workspace files "
+             "are synced over rsync. Requires passwordless SSH and rsync on both machines.",
+    )
     return parser.parse_args()
 
 
@@ -232,6 +275,8 @@ def _select_task_ids(tasks: List[Task], suite: str) -> Optional[List[str]]:
         return None
     if suite == "automated-only":
         return [task.task_id for task in tasks if task.grading_type == "automated"]
+    if suite == "judge-only":
+        return [task.task_id for task in tasks if task.grading_type in ("llm_judge", "hybrid")]
     return [task_id.strip() for task_id in suite.split(",") if task_id.strip()]
 
 
@@ -275,6 +320,65 @@ def _get_git_version(script_dir: Path) -> str:
     if result.returncode != 0:
         return ""
     return result.stdout.strip()
+
+
+def _restart_vllm_and_wait(
+    container: str,
+    health_url: str,
+    wait_timeout: int = 300,
+    ssh_host: str = "",
+    docker_host: str = "",
+) -> bool:
+    """Restart a vllm Docker container and wait until it's healthy again.
+
+    Remote restart methods (pick one):
+      ssh_host    -- passwordless SSH, e.g. "192.168.10.18"
+      docker_host -- Docker TCP API, e.g. "tcp://192.168.10.18:2375"
+                     (requires Docker daemon to listen on TCP on the remote host)
+    """
+    logger.info("🔄 Restarting vllm container '%s' to clear KV cache...", container)
+    try:
+        if docker_host:
+            env = os.environ.copy()
+            env["DOCKER_HOST"] = docker_host
+            cmd = ["docker", "restart", container]
+            restart_result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60, env=env
+            )
+        elif ssh_host:
+            cmd = ["ssh", ssh_host, "docker", "restart", container]
+            restart_result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60
+            )
+        else:
+            cmd = ["docker", "restart", container]
+            restart_result = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=60
+            )
+    except Exception as exc:
+        logger.warning("docker restart failed: %s", exc)
+        return False
+    if restart_result.returncode != 0:
+        logger.warning("docker restart non-zero exit: %s", restart_result.stderr.strip())
+        return False
+
+    logger.info("⏳ Waiting for vllm to be ready at %s ...", health_url)
+    start = time.time()
+    while time.time() - start < wait_timeout:
+        try:
+            check = subprocess.run(
+                ["curl", "-sf", "--noproxy", "*", "--max-time", "5", health_url],
+                capture_output=True,
+                timeout=10,
+            )
+            if check.returncode == 0:
+                logger.info("✅ vllm ready after %.0fs", time.time() - start)
+                return True
+        except Exception as exc:
+            logger.debug("Health check error: %s", exc)
+        time.sleep(5)
+    logger.warning("⚠️ vllm did not become ready within %ds", wait_timeout)
+    return False
 
 
 def _colorize_gradient(ascii_art: str) -> str:
@@ -473,6 +577,10 @@ def main():
             logger.error("Upload failed: %s", exc)
             sys.exit(1)
 
+    if args.openclaw_host:
+        set_remote_host(args.openclaw_host)
+        logger.info("🌐 Using remote openclaw host: %s", args.openclaw_host)
+
     logger.info("🔧 Initializing BenchmarkRunner...")
     runner = BenchmarkRunner(tasks_dir)
 
@@ -490,16 +598,33 @@ def main():
     ensure_agent_exists(agent_id, args.model, agent_workspace)
     cleanup_agent_sessions(agent_id)
 
+    vllm_reset_task_ids = {
+        t.strip() for t in args.vllm_reset_tasks.split(",") if t.strip()
+    } if args.vllm_container else set()
+
     task_ids = _select_task_ids(runner.tasks, args.suite)
+    exclude_ids = {t.strip() for t in args.exclude.split(",") if t.strip()}
+    if exclude_ids:
+        logger.info("⛔ Excluding tasks: %s", ", ".join(sorted(exclude_ids)))
     results = []
     grades_by_task_id = {}
 
     tasks_to_run = runner.tasks
     if task_ids is not None:
         tasks_to_run = [task for task in runner.tasks if task.task_id in task_ids]
+    if exclude_ids:
+        tasks_to_run = [task for task in tasks_to_run if task.task_id not in exclude_ids]
     tasks_by_id = {task.task_id: task for task in tasks_to_run}
 
     runs_per_task = max(1, args.runs)
+    # #restart vllm when start benchmarking
+    # _restart_vllm_and_wait(
+    #     args.vllm_container,
+    #     args.vllm_health_url,
+    #     ssh_host=args.vllm_host,
+    #     docker_host=args.vllm_docker_host,
+    # )
+
     for i, task in enumerate(tasks_to_run, 1):
         task_grades = []
         for run_index in range(runs_per_task):
@@ -513,6 +638,15 @@ def main():
             )
             logger.info("%s", "=" * 80)
             execution_error = None
+            # Restart vllm before tasks that may send binary content (PDF tasks)
+            # to ensure a clean KV cache state before execution.
+            if task.task_id in vllm_reset_task_ids:
+                _restart_vllm_and_wait(
+                    args.vllm_container,
+                    args.vllm_health_url,
+                    ssh_host=args.vllm_host,
+                    docker_host=args.vllm_docker_host,
+                )
             try:
                 result = execute_openclaw_task(
                     task=task,
@@ -539,9 +673,14 @@ def main():
                     "stdout": "",
                     "stderr": execution_error,
                 }
+
             try:
                 grade = grade_task(
-                    task=task, execution_result=result, skill_dir=skill_dir, verbose=args.verbose
+                    task=task,
+                    execution_result=result,
+                    skill_dir=skill_dir,
+                    judge_model=args.judge_model or args.model,
+                    verbose=args.verbose,
                 )
             except Exception as exc:
                 if execution_error:
